@@ -7,7 +7,9 @@ package zstd
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"io"
+	"math/bits"
 	"sync"
 
 	"github.com/klauspost/compress/zstd/internal/xxhash"
@@ -246,6 +248,22 @@ func (d *Decoder) ResetWithOptions(r io.Reader, opts ...DOption) error {
 		}
 	}
 	return d.Reset(r)
+}
+
+// SetDictRaw registers a raw dictionary under the given id, replacing any
+// previously registered entry with the same id. Frames referencing id will
+// decode using content as their initial history.
+//
+// SetDictRaw is not safe to call concurrently with DecodeAll/Read on the same
+// Decoder; register dictionaries before starting concurrent decodes.
+func (d *Decoder) SetDictRaw(id uint32, content []byte) {
+	if bits.UintSize > 32 && uint(len(content)) > dictMaxLength {
+		panic(fmt.Sprintf("dictionary of size %d > 2GiB too large", len(content)))
+	}
+	if d.o.dicts == nil {
+		d.o.dicts = make(map[uint32]*dict)
+	}
+	d.o.dicts[id] = &dict{id: id, content: content, offsets: [3]int{1, 4, 8}}
 }
 
 // drainOutput will drain the output until errEndOfStream is sent.

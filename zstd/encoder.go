@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/bits"
 	rdebug "runtime/debug"
 	"sync"
 
@@ -38,6 +39,7 @@ type encoder interface {
 	WindowSize(size int64) int32
 	UseBlock(*blockEnc)
 	Reset(d *dict, singleBlock bool)
+	invalidateDict()
 }
 
 type encoderState struct {
@@ -634,6 +636,58 @@ func (e *Encoder) encodeAll(enc encoder, src, dst []byte) []byte {
 		}
 	}
 	return dst
+}
+
+// SetDictRaw replaces the encoder's raw dictionary with the given (id, content)
+// pair. Subsequent calls to EncodeAll use the new dictionary; the Dictionary_ID
+// field of each emitted frame header will be id.
+//
+// Intended for use patterns where a small dictionary changes frequently (e.g. a
+// per-page delta encoder) and per-call encoder construction is too expensive.
+// SetDictRaw drains the internal encoder pool to avoid racing against in-flight
+// EncodeAll calls, then invalidates each pooled encoder's cached dict tables so
+// the next Reset rebuilds them against the new content. If the encoder was
+// previously constructed without a dictionary, the pool is rebuilt with
+// dict-capable encoders.
+//
+// SetDictRaw is not safe to call concurrently with streaming Write/Close on the
+// same Encoder; for streaming, use ResetWithOptions.
+//
+// content may be arbitrary bytes; it is used as initial history. The caller
+// must not mutate content after the call, as the encoder retains the slice.
+func (e *Encoder) SetDictRaw(id uint32, content []byte) {
+	if bits.UintSize > 32 && uint(len(content)) > dictMaxLength {
+		panic(fmt.Sprintf("dictionary of size %d > 2GiB too large", len(content)))
+	}
+	e.init.Do(e.initialize)
+
+	// Drain the pool first. Receiving cap(e.encoders) values blocks until all
+	// in-flight EncodeAll callers have returned their encoders, giving us
+	// exclusive access to e.o.dict and the pooled encoders.
+	n := cap(e.encoders)
+	encs := make([]encoder, n)
+	for i := 0; i < n; i++ {
+		encs[i] = <-e.encoders
+	}
+
+	prevHadDict := e.o.dict != nil
+	e.o.dict = &dict{id: id, content: content, offsets: [3]int{1, 4, 8}}
+
+	if !prevHadDict {
+		// Pool was built with non-dict encoder variants that panic on
+		// Reset(d!=nil). Replace each with a dict-capable encoder.
+		for i := range encs {
+			encs[i] = e.o.encoder()
+		}
+	} else {
+		for _, enc := range encs {
+			enc.invalidateDict()
+		}
+	}
+
+	for _, enc := range encs {
+		e.encoders <- enc
+	}
 }
 
 // MaxEncodedSize returns the expected maximum

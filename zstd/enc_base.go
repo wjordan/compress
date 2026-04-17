@@ -128,6 +128,13 @@ func (e *fastBase) matchlen(s, t int32, src []byte) int32 {
 	return int32(matchLen(src[s:], src[t:]))
 }
 
+// invalidateDict forces the next Reset(d, ...) with a non-nil dict to rebuild
+// all dict-derived tables, regardless of whether the new *dict pointer matches
+// the previously cached one. Used by Encoder.SetDictRaw.
+func (e *fastBase) invalidateDict() {
+	e.lastDict = nil
+}
+
 // Reset the encoding table.
 func (e *fastBase) resetBase(d *dict, singleBlock bool) {
 	if e.blk == nil {

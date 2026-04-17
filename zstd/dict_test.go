@@ -2,8 +2,10 @@ package zstd
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"io"
+	"math/rand"
 	"os"
 	"strings"
 	"testing"
@@ -786,5 +788,267 @@ func TestEncoderDictAddViaReset(t *testing.T) {
 				t.Errorf("round-trip mismatch: got %q, want %q", got, payload)
 			}
 		})
+	}
+}
+
+// setDictRawLevels returns the encoder levels exercised by the SetDictRaw tests.
+func setDictRawLevels() []EncoderLevel {
+	return []EncoderLevel{SpeedFastest, SpeedDefault, SpeedBetterCompression, SpeedBestCompression}
+}
+
+// setDictRawRoundTrip encodes src against (dictID, dictContent) using enc, then
+// decodes it against the same dict and reports any mismatch.
+func setDictRawRoundTrip(t *testing.T, enc *Encoder, dictID uint32, dictContent, src []byte) {
+	t.Helper()
+	compressed := enc.EncodeAll(src, nil)
+	dec, err := NewReader(nil, WithDecoderConcurrency(1), WithDecoderDictRaw(dictID, dictContent))
+	if err != nil {
+		t.Fatalf("NewReader: %v", err)
+	}
+	defer dec.Close()
+	got, err := dec.DecodeAll(compressed, nil)
+	if err != nil {
+		t.Fatalf("DecodeAll: %v (compressed=%d bytes)", err, len(compressed))
+	}
+	if !bytes.Equal(got, src) {
+		t.Fatalf("round-trip mismatch: len(got)=%d len(want)=%d", len(got), len(src))
+	}
+}
+
+// TestSetDictRaw_RoundTrip exercises Encoder.SetDictRaw with 100 random
+// (dict, target) pairs per level. Any stale table entry left from a previous
+// dict would either inflate output or corrupt the decoded bytes.
+func TestSetDictRaw_RoundTrip(t *testing.T) {
+	const iters = 100
+	const pageSize = 4096
+	for _, level := range setDictRawLevels() {
+		t.Run(level.String(), func(t *testing.T) {
+			enc, err := NewWriter(nil, WithEncoderConcurrency(1), WithEncoderLevel(level))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer enc.Close()
+			rng := rand.New(rand.NewSource(int64(level) * 1337))
+			for i := 0; i < iters; i++ {
+				dict := make([]byte, pageSize)
+				rng.Read(dict)
+				target := make([]byte, pageSize)
+				rng.Read(target)
+				id := uint32(i + 1)
+				enc.SetDictRaw(id, dict)
+				setDictRawRoundTrip(t, enc, id, dict, target)
+			}
+		})
+	}
+}
+
+// benchScenarios returns (name, transform) pairs mirroring Fluite's
+// benchScenarios: each transform produces a target page given a dict page.
+// Ordering is load-bearing for TestSetDictRaw_AllScenarios — append_zero_tail
+// at the end is the historical repro for the SpeedFastest ordering bug.
+func benchScenarios() []struct {
+	name      string
+	transform func(dict []byte, rng *rand.Rand) []byte
+} {
+	return []struct {
+		name      string
+		transform func(dict []byte, rng *rand.Rand) []byte
+	}{
+		{"identity", func(d []byte, _ *rand.Rand) []byte {
+			out := make([]byte, len(d))
+			copy(out, d)
+			return out
+		}},
+		{"byte_flip", func(d []byte, rng *rand.Rand) []byte {
+			out := make([]byte, len(d))
+			copy(out, d)
+			for i := 0; i < 8; i++ {
+				out[rng.Intn(len(out))] ^= 0xff
+			}
+			return out
+		}},
+		{"int64_update", func(d []byte, rng *rand.Rand) []byte {
+			out := make([]byte, len(d))
+			copy(out, d)
+			for i := 0; i < 4; i++ {
+				off := rng.Intn(len(out)-8) &^ 7
+				binary.LittleEndian.PutUint64(out[off:], rng.Uint64())
+			}
+			return out
+		}},
+		{"short_run_64B", func(d []byte, rng *rand.Rand) []byte {
+			out := make([]byte, len(d))
+			copy(out, d)
+			off := rng.Intn(len(out) - 64)
+			run := make([]byte, 64)
+			rng.Read(run)
+			copy(out[off:], run)
+			return out
+		}},
+		{"scattered", func(d []byte, rng *rand.Rand) []byte {
+			out := make([]byte, len(d))
+			copy(out, d)
+			for i := 0; i < 32; i++ {
+				out[rng.Intn(len(out))] = byte(rng.Uint32())
+			}
+			return out
+		}},
+		{"btree_shift", func(d []byte, _ *rand.Rand) []byte {
+			out := make([]byte, len(d))
+			copy(out[16:], d[:len(d)-16])
+			return out
+		}},
+		{"full_rewrite", func(d []byte, rng *rand.Rand) []byte {
+			out := make([]byte, len(d))
+			rng.Read(out)
+			return out
+		}},
+		{"append_zero_tail", func(d []byte, _ *rand.Rand) []byte {
+			// First half from dict, second half zeros. Repro shape for the
+			// SpeedFastest dict-swap CRC failure described in the fork's
+			// zstd_swap_prototype_test.go.
+			out := make([]byte, len(d))
+			copy(out, d[:len(d)/2])
+			return out
+		}},
+	}
+}
+
+// TestSetDictRaw_AllScenarios runs benchScenarios in sequence using a single
+// encoder. Running them in order (ending in append_zero_tail) is the repro
+// pattern for Bugs A and B from the spec; any table-staleness regression will
+// surface here as a CRC mismatch or decode error.
+func TestSetDictRaw_AllScenarios(t *testing.T) {
+	const pageSize = 4096
+	for _, level := range setDictRawLevels() {
+		t.Run(level.String(), func(t *testing.T) {
+			enc, err := NewWriter(nil, WithEncoderConcurrency(1), WithEncoderLevel(level))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer enc.Close()
+			rng := rand.New(rand.NewSource(int64(level)*7 + 1))
+			scenarios := benchScenarios()
+			for i, sc := range scenarios {
+				dict := make([]byte, pageSize)
+				rng.Read(dict)
+				target := sc.transform(dict, rng)
+				id := uint32(i + 1)
+				enc.SetDictRaw(id, dict)
+				t.Run(sc.name, func(t *testing.T) {
+					setDictRawRoundTrip(t, enc, id, dict, target)
+				})
+			}
+		})
+	}
+}
+
+// TestSetDictRaw_ShiftPattern_CompressesWell pins the "no compression" symptom
+// of Bug A. A shift-of-the-dict target should be almost entirely expressible as
+// offsets into the dict; we require < 5% of page size on every level.
+func TestSetDictRaw_ShiftPattern_CompressesWell(t *testing.T) {
+	const pageSize = 4096
+	// Budget: 5% of page size.
+	budget := pageSize / 20
+
+	rng := rand.New(rand.NewSource(42))
+	dict := make([]byte, pageSize)
+	rng.Read(dict)
+	target := make([]byte, pageSize)
+	copy(target[16:], dict[:pageSize-16])
+
+	for _, level := range setDictRawLevels() {
+		t.Run(level.String(), func(t *testing.T) {
+			enc, err := NewWriter(nil, WithEncoderConcurrency(1), WithEncoderLevel(level))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer enc.Close()
+			enc.SetDictRaw(1, dict)
+			compressed := enc.EncodeAll(target, nil)
+			if len(compressed) > budget {
+				t.Fatalf("shift target compressed to %d bytes, want <= %d (5%% of %d); stale-dict-table regression?",
+					len(compressed), budget, pageSize)
+			}
+			setDictRawRoundTrip(t, enc, 1, dict, target)
+		})
+	}
+}
+
+// TestDecoderSetDictRaw verifies Decoder.SetDictRaw registers dicts by id so
+// frames emitted with matching ids can be decoded in any order.
+func TestDecoderSetDictRaw(t *testing.T) {
+	const pageSize = 4096
+	const n = 10
+
+	rng := rand.New(rand.NewSource(17))
+	dicts := make([][]byte, n)
+	targets := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		dicts[i] = make([]byte, pageSize)
+		rng.Read(dicts[i])
+		targets[i] = make([]byte, pageSize)
+		rng.Read(targets[i])
+	}
+
+	enc, err := NewWriter(nil, WithEncoderConcurrency(1), WithEncoderLevel(SpeedDefault))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer enc.Close()
+
+	frames := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		enc.SetDictRaw(uint32(i+1), dicts[i])
+		frames[i] = enc.EncodeAll(targets[i], nil)
+	}
+
+	dec, err := NewReader(nil, WithDecoderConcurrency(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dec.Close()
+	for i := 0; i < n; i++ {
+		dec.SetDictRaw(uint32(i+1), dicts[i])
+	}
+	for i := 0; i < n; i++ {
+		got, err := dec.DecodeAll(frames[i], nil)
+		if err != nil {
+			t.Fatalf("frame %d: DecodeAll: %v", i, err)
+		}
+		if !bytes.Equal(got, targets[i]) {
+			t.Fatalf("frame %d: mismatch", i)
+		}
+	}
+}
+
+// BenchmarkSetDictRawSwap measures the cost of a per-call dict swap + encode
+// against a single pooled encoder. Target: < 25 µs per op at SpeedDefault.
+func BenchmarkSetDictRawSwap(b *testing.B) {
+	const pageSize = 4096
+	rng := rand.New(rand.NewSource(1))
+	dicts := make([][]byte, 64)
+	targets := make([][]byte, 64)
+	for i := range dicts {
+		dicts[i] = make([]byte, pageSize)
+		rng.Read(dicts[i])
+		targets[i] = make([]byte, pageSize)
+		rng.Read(targets[i])
+	}
+
+	enc, err := NewWriter(nil, WithEncoderConcurrency(1), WithEncoderLevel(SpeedDefault))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer enc.Close()
+	dst := make([]byte, 0, pageSize*2)
+
+	b.ResetTimer()
+	b.ReportAllocs()
+	b.SetBytes(int64(pageSize))
+	for i := 0; i < b.N; i++ {
+		idx := i & 63
+		enc.SetDictRaw(uint32(i+1), dicts[idx])
+		dst = enc.EncodeAll(targets[idx], dst[:0])
 	}
 }
