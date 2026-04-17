@@ -250,12 +250,10 @@ func (d *Decoder) ResetWithOptions(r io.Reader, opts ...DOption) error {
 	return d.Reset(r)
 }
 
-// SetDictRaw registers a raw dictionary under the given id, replacing any
-// previously registered entry with the same id. Frames referencing id will
-// decode using content as their initial history.
-//
-// SetDictRaw is not safe to call concurrently with DecodeAll/Read on the same
-// Decoder; register dictionaries before starting concurrent decodes.
+// SetDictRaw adds or replaces the raw dictionary registered under id.
+// Next DecodeAll on a frame carrying that dict id will use content.
+// Safe for concurrent use with Encode… variants on a different
+// instance; must not race with DecodeAll on this Decoder.
 func (d *Decoder) SetDictRaw(id uint32, content []byte) {
 	if bits.UintSize > 32 && uint(len(content)) > dictMaxLength {
 		panic(fmt.Sprintf("dictionary of size %d > 2GiB too large", len(content)))

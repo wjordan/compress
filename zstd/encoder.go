@@ -638,23 +638,13 @@ func (e *Encoder) encodeAll(enc encoder, src, dst []byte) []byte {
 	return dst
 }
 
-// SetDictRaw replaces the encoder's raw dictionary with the given (id, content)
-// pair. Subsequent calls to EncodeAll use the new dictionary; the Dictionary_ID
-// field of each emitted frame header will be id.
+// SetDictRaw changes the raw dictionary used by subsequent EncodeAll /
+// Write calls on this Encoder. content is used as an initial history
+// (no trained-dict header). The new id is embedded in the next frame
+// header and is the key the decoder must register under.
 //
-// Intended for use patterns where a small dictionary changes frequently (e.g. a
-// per-page delta encoder) and per-call encoder construction is too expensive.
-// SetDictRaw drains the internal encoder pool to avoid racing against in-flight
-// EncodeAll calls, then invalidates each pooled encoder's cached dict tables so
-// the next Reset rebuilds them against the new content. If the encoder was
-// previously constructed without a dictionary, the pool is rebuilt with
-// dict-capable encoders.
-//
-// SetDictRaw is not safe to call concurrently with streaming Write/Close on the
-// same Encoder; for streaming, use ResetWithOptions.
-//
-// content may be arbitrary bytes; it is used as initial history. The caller
-// must not mutate content after the call, as the encoder retains the slice.
+// Must not be called concurrently with encode operations on the same
+// Encoder. Safe to call repeatedly with different content.
 func (e *Encoder) SetDictRaw(id uint32, content []byte) {
 	if bits.UintSize > 32 && uint(len(content)) > dictMaxLength {
 		panic(fmt.Sprintf("dictionary of size %d > 2GiB too large", len(content)))
